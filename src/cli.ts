@@ -10,7 +10,21 @@ import {
   fetchBridgeHistory,
   runPreTransferCheck,
   type LedgerCategory,
+  type ParsedLedgerEvent,
 } from './bridge.js';
+import {
+  AUDIT_SUMMARY_COLUMNS,
+  LEDGER_EVENT_COLUMNS,
+  auditEventRows,
+  auditSummaryRows,
+  parseAddressList,
+  runBridgeAudit,
+  type BridgeAuditReport,
+  type TransferBreakdown,
+  type WalletBridgeAudit,
+} from './audit.js';
+import { parseExportFormat, resolveExportFormat, writeExport, type ExportFormat } from './export.js';
+import { writeFileSync } from 'node:fs';
 import {
   formatAmount,
   formatTimestamp,
@@ -89,6 +103,10 @@ Read-only commands (zero API key required):
     --type <all|deposit|withdraw|transfer|spot-perp|staking|vault>
     --limit <n>                       Max rows to display (default: 30)
     --csv                             Output ledger rows as CSV
+  audit <0xAddress>                   Reconcile bridge deposits, withdrawals, fees, and transfers
+    --addresses <0x..,0x..>           Audit several wallets and add a combined summary
+    --days <n>                        Lookback window in days (default: 30)
+    --events                          Include every classified ledger event in the output
   check <0xDestination>               Run Hyperliquid pre-transfer check (activation fee, sanction status)
     --source <0xAddress>              Optional sender address (defaults to HL_USER_ADDRESS or destination)
 
@@ -107,6 +125,8 @@ Action commands (dry-run by default; pass --live with HL_PRIVATE_KEY to broadcas
 Global flags:
   --testnet                           Use Hyperliquid testnet (default: mainnet)
   --json                              Output machine-readable JSON
+  --out <file>                        Export history or audit results to a file
+  --format <csv|json|jsonl>           Export format for --out (default: from file extension)
   --live                              Broadcast signed action (requires HL_PRIVATE_KEY)
   --help, -h                          Show this help message
 `);
@@ -129,6 +149,115 @@ function printActionPreview(preview: {
     console.log('Exchange response:');
     console.log(JSON.stringify(preview.response, null, 2));
   }
+}
+
+
+const HISTORY_COLUMNS = ['time_utc', 'category', 'raw_type', 'direction', 'token', 'amount', 'usdc_value', 'counterparty', 'hash', 'detail'];
+
+function historyRows(events: ParsedLedgerEvent[]): Array<Record<string, unknown>> {
+  return events.map((e) => ({
+    time_utc: formatTimestamp(e.time),
+    category: e.category,
+    raw_type: e.rawType,
+    direction: e.direction,
+    token: e.token,
+    amount: e.amount,
+    usdc_value: e.usdcValue,
+    counterparty: e.counterparty ?? '',
+    hash: e.hash,
+    detail: e.detail,
+  }));
+}
+
+function resolveExportTarget(
+  flags: Record<string, string | boolean>,
+): { path: string; format: ExportFormat } | undefined {
+  if (flags.out === true) throw new Error('Missing file path for --out. Example: --out bridge-audit.csv');
+  const path = flagString(flags, 'out');
+  if (flags.format === true) throw new Error('Missing value for --format. Expected one of: csv, json, jsonl.');
+  const format = parseExportFormat(flagString(flags, 'format'));
+  if (format && !path) throw new Error('--format needs --out <file>. Example: --out bridge-audit.csv --format csv');
+  return path ? { path, format: resolveExportFormat(path, format) } : undefined;
+}
+
+function stripEvents(report: BridgeAuditReport): unknown {
+  return {
+    ...report,
+    wallets: report.wallets.map(({ events: _events, ...rest }) => rest),
+  };
+}
+
+function countUsd(c: { count: number; totalUsdc: number }): string {
+  return `${c.count} (${formatUsd(c.totalUsdc)})`;
+}
+
+function breakdownText(b: TransferBreakdown): string {
+  const parts = [
+    ['USDC transfers', b.internalTransfer],
+    ['spot', b.spotTransfer],
+    ['subaccount', b.subAccountTransfer],
+    ['send', b.send],
+  ] as const;
+  const shown = parts.filter(([, v]) => v.count > 0).map(([label, v]) => `${label} ${v.count} (${formatUsd(v.totalUsdc)})`);
+  return shown.length ? shown.join(', ') : 'none';
+}
+
+function renderWalletAudit(label: string, w: Omit<WalletBridgeAudit, 'address' | 'events'>): string[] {
+  const lines = [
+    label,
+    `  Ledger events        : ${w.ledgerEvents}${w.ledgerPages > 1 ? ` (${w.ledgerPages} ledger requests)` : ''}${w.complete ? '' : ' (partial: ledger page limit reached)'}`,
+    `  Bridge deposits      : ${countUsd(w.deposits)}`,
+    `  Bridge withdrawals   : ${countUsd(w.withdrawals)}, fees paid ${formatUsd(w.withdrawals.feesUsdc)}`,
+    `  Net bridge flow      : ${formatUsd(w.netBridgeFlowUsdc)}`,
+    `  Transfers in         : ${countUsd(w.transfersIn.total)}: ${breakdownText(w.transfersIn)}`,
+    `  Transfers out        : ${countUsd(w.transfersOut.total)}: ${breakdownText(w.transfersOut)}`,
+    `  Net transfer flow    : ${formatUsd(w.netTransferFlowUsdc)}`,
+  ];
+  if (w.selfMoves.count > 0) {
+    lines.push(`  Self moves           : ${countUsd(w.selfMoves)} (spot, perp, and DEX moves within the wallet)`);
+  }
+  if (w.hyperEvmIn.count > 0 || w.hyperEvmOut.count > 0) {
+    lines.push(`  HyperEVM transfers   : in ${countUsd(w.hyperEvmIn)}, out ${countUsd(w.hyperEvmOut)}`);
+  }
+  if (w.stakingMoves.count > 0) {
+    lines.push(`  Staking moves        : ${w.stakingMoves.count} (excluded from transfer totals)`);
+  }
+  if (w.largestMovement) {
+    const m = w.largestMovement;
+    lines.push(
+      `  Largest movement     : ${formatUsd(m.usdcValue)} ${m.kind} ${m.direction} on ${formatTimestamp(m.time)}${m.address && label.startsWith('Combined') ? ` (${shortenAddress(m.address)})` : ''}`,
+    );
+  } else {
+    lines.push('  Largest movement     : none');
+  }
+  return lines;
+}
+
+export function renderAudit(report: BridgeAuditReport, includeEvents = false): string {
+  const lines: string[] = [
+    `Hyperliquid Bridge Flow Audit (${report.network}) - last ${report.days}d, ${report.wallets.length} ${report.wallets.length === 1 ? 'wallet' : 'wallets'}`,
+    `Window: ${report.windowStartUtc.slice(0, 19).replace('T', ' ')}Z to ${report.windowEndUtc.slice(0, 19).replace('T', ' ')}Z`,
+    '',
+  ];
+  for (const w of report.wallets) {
+    lines.push(...renderWalletAudit(`Wallet ${w.address}`, w), '');
+    if (includeEvents && w.events.length > 0) {
+      const rows = w.events.map((e) => [
+        formatTimestamp(e.time),
+        e.kind,
+        e.direction,
+        `${formatAmount(e.amount, 4)} ${e.token}`,
+        formatUsd(e.usdcValue),
+        e.counterparty && e.counterparty.startsWith('0x') ? shortenAddress(e.counterparty) : e.counterparty || '-',
+        e.detail,
+      ]);
+      lines.push(renderTable(['Time (UTC)', 'Kind', 'Dir', 'Amount', 'USD value', 'Counterparty', 'Detail'], rows), '');
+    }
+  }
+  if (report.wallets.length > 1) {
+    lines.push(...renderWalletAudit(`Combined (${report.combined.walletCount} wallets)`, report.combined), '');
+  }
+  return lines.join('\n').trimEnd();
 }
 
 async function main(): Promise<void> {
@@ -188,6 +317,22 @@ async function main(): Promise<void> {
       const days = flagNumber(flags, 'days', 30);
       const limit = flagNumber(flags, 'limit', 30);
       const type = (flagString(flags, 'type') || 'all') as LedgerCategory | 'all';
+      const exportTarget = resolveExportTarget(flags);
+      if (exportTarget) {
+        const full = await fetchBridgeHistory(client, address, {
+          days,
+          type,
+          limit: flags.limit !== undefined ? limit : Number.MAX_SAFE_INTEGER,
+        });
+        console.log(
+          writeExport(
+            exportTarget.path,
+            { rows: historyRows(full.events), columns: HISTORY_COLUMNS, document: full },
+            exportTarget.format,
+          ),
+        );
+        return;
+      }
       const result = await fetchBridgeHistory(client, address, { days, type, limit });
 
       if (asJson) {
@@ -230,6 +375,51 @@ async function main(): Promise<void> {
         e.detail,
       ]);
       console.log(renderTable(['Time (UTC)', 'Category', 'Dir', 'Amount', 'Counterparty', 'Detail'], rows));
+      return;
+    }
+
+    case 'audit': {
+      const addresses = parseAddressList([
+        ...positionals,
+        flagString(flags, 'addresses'),
+        positionals.length === 0 && !flagString(flags, 'addresses') ? process.env.HL_USER_ADDRESS : undefined,
+      ]);
+      if (addresses.length === 0) {
+        throw new Error('Usage: hl-bridge audit <0xAddress> | --addresses 0x...,0x... [--days 30]');
+      }
+      const days = flagNumber(flags, 'days', 30);
+      const report = await runBridgeAudit(client, addresses, { days, testnet });
+      const includeEvents = Boolean(flags.events);
+      const exportTarget = resolveExportTarget(flags);
+
+      if (exportTarget) {
+        const summary = auditSummaryRows(report);
+        const events = auditEventRows(report);
+        const payload =
+          exportTarget.format === 'jsonl' && includeEvents
+            ? {
+                rows: [
+                  ...summary.map((r) => ({ record: 'summary', ...r })),
+                  ...events.map((r) => ({ record: 'event', ...r })),
+                ],
+                columns: ['record', ...new Set([...AUDIT_SUMMARY_COLUMNS, ...LEDGER_EVENT_COLUMNS])],
+              }
+            : exportTarget.format === 'csv' && includeEvents
+              ? { rows: events, columns: LEDGER_EVENT_COLUMNS }
+              : {
+                  rows: summary,
+                  columns: AUDIT_SUMMARY_COLUMNS,
+                  document: includeEvents ? report : stripEvents(report),
+                };
+        console.log(writeExport(exportTarget.path, payload, exportTarget.format));
+        return;
+      }
+
+      if (asJson) {
+        console.log(JSON.stringify(includeEvents ? report : stripEvents(report), null, 2));
+        return;
+      }
+      console.log(renderAudit(report, includeEvents));
       return;
     }
 
