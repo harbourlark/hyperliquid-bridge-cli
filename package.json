@@ -45,5 +45,14 @@
   "devDependencies": {
     "@types/node": "^22.15.0",
     "typescript": "^5.8.3"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harbourlark/hyperliquid-bridge-cli.git"
+  },
+  "homepage": "https://github.com/harbourlark/hyperliquid-bridge-cli#readme",
+  "bugs": {
+    "url": "https://github.com/harbourlark/hyperliquid-bridge-cli/issues"
+  },
+  "author": "harbourlark"
 }

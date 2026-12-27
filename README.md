@@ -16,6 +16,19 @@ Read-only commands (`balances`, `history`, `audit`, `check`) require zero API ke
 
 Requires Node.js 20 or newer.
 
+From npm, with Node.js 20 or newer:
+
+```bash
+# Run without installing
+npx --yes hyperliquid-bridge-cli --help
+
+# Or install globally, which adds the hl-bridge command
+npm install -g hyperliquid-bridge-cli
+hl-bridge --help
+```
+
+Or from a clone of this repository:
+
 ```bash
 git clone https://github.com/harbourlark/hyperliquid-bridge-cli.git
 cd hyperliquid-bridge-cli
